@@ -1,0 +1,140 @@
+diff --git a/turbopack/crates/turbo-persistence/src/db.rs b/turbopack/crates/turbo-persistence/src/db.rs
+--- a/turbopack/crates/turbo-persistence/src/db.rs
++++ b/turbopack/crates/turbo-persistence/src/db.rs
+@@ -413,6 +413,9 @@
+ /// using a single write batch. It allows for concurrent reads.
+ pub struct TurboPersistence<S: ParallelScheduler, const FAMILIES: usize> {
+     parallel_scheduler: S,
++    /// Eager opens hold a shared guard for one file at a time. Closing the database
++    /// cancels queued opens and waits only for opens already accessing this directory.
++    eager_opens_cancelled: Arc<RwLock<bool>>,
+     /// The path to the directory where the database is stored
+     path: PathBuf,
+     /// If true, the database is opened in read-only mode. In this mode, no writes are allowed and
+@@ -444,6 +447,12 @@
+     stats: TrackedStats,
+ }
+ 
++impl<S: ParallelScheduler, const FAMILIES: usize> Drop for TurboPersistence<S, FAMILIES> {
++    fn drop(&mut self) {
++        self.cancel_eager_opens();
++    }
++}
++
+ /// The inner state of the database.
+ struct Inner<const FAMILIES: usize> {
+     /// The list of meta files in the database sharded by family. This is used to derive the SST
+@@ -594,6 +603,7 @@
+     ) -> Self {
+         Self {
+             parallel_scheduler,
++            eager_opens_cancelled: Arc::default(),
+             path,
+             read_only,
+             inner: RwLock::new(Inner {
+@@ -652,8 +662,13 @@
+         let db_path: Arc<Path> = self.path.as_path().into();
+         for task in tasks {
+             let db_path = db_path.clone();
++            let cancelled = Arc::clone(&self.eager_opens_cancelled);
+             self.parallel_scheduler.spawn_blocking(move || {
+                 for open in task {
++                    let guard = cancelled.read();
++                    if *guard {
++                        break;
++                    }
+                     open.run(&db_path);
+                 }
+             });
+@@ -1036,8 +1051,15 @@
+         })
+     }
+ 
++    fn cancel_eager_opens(&self) {
++        // Take the exclusive guard before releasing files. No queued task can
++        // reopen an SST by its old path once the directory has been reused.
++        *self.eager_opens_cancelled.write() = true;
++    }
++
+     /// Clears all caches of the database.
+     pub fn clear_cache(&self) {
++        self.cancel_eager_opens();
+         self.clear_block_caches();
+         for meta in self.inner.write().meta_files_by_family.iter_mut().flatten() {
+             meta.clear_cache();
+@@ -2877,6 +2899,7 @@
+     /// Shuts down the database. This will print statistics if the `print_stats` feature is enabled.
+     /// Retries deletion of all previously-deferred files and clears successfully deleted batches.
+     pub fn shutdown(&self) {
++        self.cancel_eager_opens();
+         #[cfg(feature = "print_stats")]
+         println!("{:#?}", self.statistics());
+         self.retry_deferred_deletions();
+diff --git a/turbopack/crates/turbo-persistence/src/meta_file.rs b/turbopack/crates/turbo-persistence/src/meta_file.rs
+--- a/turbopack/crates/turbo-persistence/src/meta_file.rs
++++ b/turbopack/crates/turbo-persistence/src/meta_file.rs
+@@ -3,7 +3,7 @@
+     mem::take,
+     ops::Deref,
+     path::{Path, PathBuf},
+-    sync::{Arc, OnceLock},
++    sync::{Arc, OnceLock, Weak},
+ };
+ 
+ use anyhow::{Context, Result, bail, ensure};
+@@ -141,8 +141,7 @@
+     /// The static sorted file, opened eagerly in the background (see [`EagerSstOpen`]) or lazily
+     /// by the first lookup that needs it, whichever comes first.
+     ///
+-    /// Shared with the background open, which fills the slot even if this entry is dropped in the
+-    /// meantime.
++    /// Only the entry owns the slot while a background open is queued.
+     sst: Arc<OnceLock<StaticSortedFile>>,
+ }
+ 
+@@ -218,11 +217,10 @@
+ /// A pending background open of the SST file of a [`MetaEntry`], collected by
+ /// [`MetaFile::collect_eager_sst_opens`] and run on a blocking thread with [`EagerSstOpen::run`].
+ ///
+-/// It holds a strong reference to the entry's SST slot, so every open runs to completion: an entry
+-/// dropped in the meantime (e.g. retired by compaction) keeps only its slot alive, and the opened
+-/// file is closed again when the open finishes.
++/// A queued open must not keep a file opened by a foreground lookup alive past cache
++/// invalidation. Upgrade the slot only while running under the database's read guard.
+ pub(crate) struct EagerSstOpen {
+-    slot: Arc<OnceLock<StaticSortedFile>>,
++    slot: Weak<OnceLock<StaticSortedFile>>,
+     sst_data: StaticSortedFileMetaData,
+     compression: Compression,
+     access_mode: AccessMode,
+@@ -235,7 +233,10 @@
+     /// file opens it lazily and reports the error itself. A lookup that needs the file while it is
+     /// being opened here waits for this open instead of starting a second one.
+     pub(crate) fn run(self, db_path: &Path) {
+-        let _ = self.slot.get_or_try_init(|| {
++        let Some(slot) = self.slot.upgrade() else {
++            return;
++        };
++        let _ = slot.get_or_try_init(|| {
+             StaticSortedFile::open(db_path, self.sst_data, self.compression, self.access_mode)
+         });
+     }
+@@ -515,8 +516,7 @@
+ 
+     pub fn clear_cache(&mut self) {
+         for entry in self.entries.iter_mut() {
+-            // Replace the slot instead of taking its value: a background open that is still
+-            // pending holds the old slot, so it can't re-populate the cleared cache.
++            // Discard the slot so pending weak references cannot repopulate the cache.
+             entry.sst = Default::default();
+         }
+     }
+@@ -528,7 +528,7 @@
+                 .iter()
+                 .filter(|entry| entry.sst.get().is_none())
+                 .map(|entry| EagerSstOpen {
+-                    slot: entry.sst.clone(),
++                    slot: Arc::downgrade(&entry.sst),
+                     sst_data: entry.sst_data,
+                     compression: entry.compression,
+                     access_mode: self.access_mode,
