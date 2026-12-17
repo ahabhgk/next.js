@@ -1,4 +1,4 @@
-name: Windows turbo-persistence reset
+name: Windows turbo-persistence directory rename
 on:
   push:
     branches: ['hgk/turbo-persistence-windows-17477']
@@ -6,7 +6,7 @@ on:
 permissions: {}
 
 jobs:
-  reset:
+  rename:
     if: github.repository == 'ahabhgk/next.js'
     runs-on: windows-latest
     timeout-minutes: 25
@@ -48,7 +48,7 @@ jobs:
 
           print(platform.platform(), platform.machine(), "CPUs", os.cpu_count())
           assert sys.platform == "win32"
-          test = "tests::reset_database_after_version_change::"
+          test = "tests::rename_database_directory_after_shutdown::"
           runs = 20
           rows = []
           failed = False
@@ -87,7 +87,7 @@ jobs:
                   failed |= count > 0
                   rows.append(f"| {variant} | {case.rsplit('_', 1)[1]} | {runs - count} | {count} | {dict(errors)} |")
                   print(rows[-1])
-          summary = ["### Windows database reset", "| Build | Mode | Passed | Failed | Errors |",
+          summary = ["### Windows database directory rename", "| Build | Mode | Passed | Failed | Errors |",
                      "| --- | --- | ---: | ---: | --- |", *rows]
           for line in summary:
               print(line)

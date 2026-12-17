@@ -729,13 +729,13 @@ fn persist_changes(#[case] mmap: bool) -> Result<()> {
 #[rstest]
 #[case::mmap(true)]
 #[case::file(false)]
-fn reset_database_after_version_change(#[case] mmap: bool) -> Result<()> {
+fn rename_database_directory_after_shutdown(#[case] mmap: bool) -> Result<()> {
     let tempdir = tempfile::tempdir()?;
     let path = tempdir.path().join("db");
-    let stale = tempdir.path().join("stale");
+    let renamed = tempdir.path().join("renamed");
 
-    // Spread the cache across many SSTs and store its version in a separate family.
-    let mut config = config_with_mmap::<2>(mmap);
+    // Spread the keys across many SSTs so a lookup can finish while other SSTs are still opening.
+    let mut config = config_with_mmap::<1>(mmap);
     config.family_configs[0].initial_shard_bits = crate::shard::ShardBits::new(8);
     {
         let db = open_db_with_config(&path, config.clone())?;
@@ -743,24 +743,22 @@ fn reset_database_after_version_change(#[case] mmap: bool) -> Result<()> {
         for key in 0..4096u32 {
             batch.put(0, key.to_be_bytes().to_vec(), vec![1u8].into())?;
         }
-        batch.put(1, b"validator".to_vec(), b"v1".to_vec().into())?;
         db.commit_write_batch(batch)?;
         db.shutdown();
     }
 
-    // An outdated cache is closed after reading only the version, while other SSTs
-    // may still be opening in the background.
+    let key = 42u32.to_be_bytes();
     {
         let db = open_db_with_config(&path, config.clone())?;
-        assert_eq!(db.get(1, b"validator")?.as_deref(), Some(&b"v1"[..]));
+        assert_eq!(db.get(0, &key)?.as_deref(), Some(&[1u8][..]));
         db.clear_cache();
         db.shutdown();
     }
 
-    fs::rename(&path, &stale)?;
-    let db = open_db_with_config(&path, config)?;
-    assert!(db.is_empty());
-    assert_eq!(db.get(1, b"validator")?, None);
+    // On Windows an open SST can prevent renaming the directory.
+    fs::rename(&path, &renamed)?;
+    let db = open_db_with_config(&renamed, config)?;
+    assert_eq!(db.get(0, &key)?.as_deref(), Some(&[1u8][..]));
     db.shutdown();
     Ok(())
 }
