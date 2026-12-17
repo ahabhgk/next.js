@@ -1,17 +1,8 @@
 diff --git a/turbopack/crates/turbo-persistence/src/db.rs b/turbopack/crates/turbo-persistence/src/db.rs
-index 14ebb874915..40cb9c584d5 100644
+index 14ebb874915..1695158d466 100644
 --- a/turbopack/crates/turbo-persistence/src/db.rs
 +++ b/turbopack/crates/turbo-persistence/src/db.rs
-@@ -8,7 +8,7 @@ use std::{
-     ops::RangeInclusive,
-     path::{Path, PathBuf},
-     sync::{
--        Arc, OnceLock,
-+        Arc, OnceLock, Weak,
-         atomic::{AtomicBool, AtomicU32, Ordering},
-     },
- };
-@@ -409,9 +409,35 @@ impl std::ops::Add for BatchGetCounts {
+@@ -409,9 +409,31 @@ impl std::ops::Add for BatchGetCounts {
      }
  }
  
@@ -19,18 +10,14 @@ index 14ebb874915..40cb9c584d5 100644
 +/// [`TurboPersistence::shutdown`].
 +#[derive(Default)]
 +struct EagerSstOpenGuard {
-+    /// The tasks own the path so it is freed as soon as they finish. Taking the path cancels all
-+    /// remaining opens.
-+    db_path: Weak<RwLock<Option<PathBuf>>>,
++    /// Each task holds a read guard while opening one SST file. Cancelling waits for these opens
++    /// to finish but doesn't wait for queued tasks to start.
++    cancelled: Arc<RwLock<bool>>,
 +}
 +
 +impl EagerSstOpenGuard {
 +    fn cancel(&self) {
-+        if let Some(db_path) = self.db_path.upgrade() {
-+            // Each task holds a read guard while opening one SST file. Wait for these opens so
-+            // the caller can rename the directory on Windows, even if other tasks are still queued.
-+            db_path.write().take();
-+        }
++        *self.cancelled.write() = true;
 +    }
 +}
 +
@@ -47,7 +34,7 @@ index 14ebb874915..40cb9c584d5 100644
      parallel_scheduler: S,
      /// The path to the directory where the database is stored
      path: PathBuf,
-@@ -593,6 +619,7 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
+@@ -593,6 +615,7 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
          }: OpenOpts<S, FAMILIES>,
      ) -> Self {
          Self {
@@ -55,66 +42,21 @@ index 14ebb874915..40cb9c584d5 100644
              parallel_scheduler,
              path,
              read_only,
-@@ -614,8 +641,8 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
-         }
-     }
- 
--    /// Opens the SST files of `meta_files` that aren't open yet in the background, so that lookups
--    /// usually find them open. Called once the database has loaded its meta files, where the SST
-+    /// Opens SST files in the background so that lookups usually find them open.
-+    /// Called once the database has loaded its meta files, where the SST
-     /// files may be on slow (e.g. network attached) storage and opening them one at a time as
-     /// lookups first reach them would serialize their dependent reads.
-     ///
-@@ -624,7 +651,7 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
-     /// since lookups consult them first. See [`EagerSstOpen`] for how an open interacts with
-     /// lookups and with entries that are dropped in the meantime. Disabled on WASI, where SST files
-     /// are only opened lazily.
--    fn spawn_eager_sst_opens<'l>(&self, meta_files: impl DoubleEndedIterator<Item = &'l MetaFile>) {
-+    fn spawn_eager_sst_opens(&mut self) {
-         if cfg!(target_os = "wasi") {
-             // WASI runtimes that run each thread as its own instance (like the Node based test
-             // host in `scripts/wasi-test-host`) give every thread its own file descriptor table.
-@@ -633,7 +660,8 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
-             return;
-         }
-         let mut opens = Vec::new();
--        for meta_file in meta_files.rev() {
-+        let inner = self.inner.get_mut();
-+        for meta_file in inner.meta_files_by_family.iter().flatten().rev() {
-             meta_file.collect_eager_sst_opens(&mut opens);
-         }
-         if opens.is_empty() {
-@@ -649,12 +677,17 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
-         for (index, open) in opens.into_iter().enumerate() {
-             tasks[index % task_count].push(open);
-         }
--        let db_path: Arc<Path> = self.path.as_path().into();
-+        let db_path = Arc::new(RwLock::new(Some(self.path.clone())));
-+        self.eager_sst_opens.db_path = Arc::downgrade(&db_path);
+@@ -652,8 +675,13 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
+         let db_path: Arc<Path> = self.path.as_path().into();
          for task in tasks {
              let db_path = db_path.clone();
++            let cancelled = self.eager_sst_opens.cancelled.clone();
              self.parallel_scheduler.spawn_blocking(move || {
                  for open in task {
--                    open.run(&db_path);
-+                    let path = db_path.read();
-+                    let Some(path) = path.as_deref() else {
++                    let cancelled = cancelled.read();
++                    if *cancelled {
 +                        return;
-+                    };
-+                    open.run(path);
++                    }
+                     open.run(&db_path);
                  }
              });
-         }
-@@ -893,7 +926,7 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
-         rebuild_shard_index(&self.config, inner);
-         inner.current_sequence_number = current;
-         self.is_empty.store(inner.is_empty(), Ordering::Relaxed);
--        self.spawn_eager_sst_opens(self.inner.read().meta_files_by_family.iter().flatten());
-+        self.spawn_eager_sst_opens();
-         Ok(true)
-     }
- 
-@@ -1036,8 +1069,9 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
+@@ -1036,8 +1064,9 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
          })
      }
  
@@ -125,7 +67,7 @@ index 14ebb874915..40cb9c584d5 100644
          self.clear_block_caches();
          for meta in self.inner.write().meta_files_by_family.iter_mut().flatten() {
              meta.clear_cache();
-@@ -2874,9 +2908,11 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
+@@ -2874,9 +2903,11 @@ impl<S: ParallelScheduler, const FAMILIES: usize> TurboPersistence<S, FAMILIES>
              .collect())
      }
  
